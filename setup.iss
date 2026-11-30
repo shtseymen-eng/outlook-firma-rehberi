@@ -2,7 +2,7 @@
 ; Inno Setup 6 - Poliport / S.SEYMEN
 
 #define AppName      "Outlook Firma Rehberi"
-#define AppVersion   "4.6"
+#define AppVersion   "4.7"
 #define AppPublisher "Poliport - S.SEYMEN"
 #define AppExeName   "OutlookFirmaRehberi.exe"
 #define AppDir       "OutlookFirmaRehberi"
@@ -17,7 +17,7 @@ DefaultDirName          = {autopf}\{#AppDir}
 DefaultGroupName        = {#AppName}
 AllowNoIcons            = yes
 OutputDir               = dist
-OutputBaseFilename      = OutlookFirmaRehberi_v4.6_Setup
+OutputBaseFilename      = OutlookFirmaRehberi_v4.7_Setup
 SetupIconFile           = assets\icon.ico
 UninstallDisplayIcon    = {app}\{#AppExeName}
 Compression             = lzma2/ultra64

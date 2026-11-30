@@ -6,6 +6,7 @@ Gereksinim: pip install pywin32 openpyxl
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import tempfile, shutil, sys
 import threading, json, os, datetime, re
 from pathlib import Path
 from html.parser import HTMLParser
@@ -37,7 +38,8 @@ F_HDR   = ("Segoe UI", 10, "bold")
 F_BODY  = ("Segoe UI",  9)
 F_SMALL = ("Segoe UI",  8)
 
-DATA_FILE = Path(__file__).parent / "rehber_data.json"
+DATA_FILE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "OutlookFirmaRehberi" / "rehber_data.json"
+LEGACY_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent / "rehber_data.json"
 
 KISISEL_DOMAINS = {
     "gmail.com","hotmail.com","hotmail.com.tr","yahoo.com","yahoo.com.tr",
@@ -133,95 +135,119 @@ def _firma_from_sig(blk):
             if pat.search(l): return l.strip()
     return ""
 
-def _sig_block(body):
-    markers = [
-        r"^\s*-{2,}\s*$",
-        r"(?i)^\s*(iyi çalışmalar|saygılarımla|regards|best regards|thanks|"
-        r"teşekkürler|kind regards|br,?|cheers|sincerely|iyi günler|good day)\s*[,.]?\s*$",
-    ]
-    lines = body.splitlines()
-    for i, line in enumerate(lines):
-        for pat in markers:
-            if re.match(pat, line):
-                return "\n".join(lines[i:])
-    return "\n".join(lines[-20:]) if len(lines) > 20 else body
-
-def parse_mail(msg):
+def value(obj, key, default=""):
     try:
-        em = (msg.SenderEmailAddress or "").strip()
-        nm = (msg.SenderName or "").strip()
-        if "SMTP:" in em: em = em.split("SMTP:")[-1].strip()
-        em = em.lower()
-        if not em or em.startswith("/o=") or not RE_EMAIL.match(em): return None
-        dom = em.split("@")[-1].lower()
-        kisisel = dom in KISISEL_DOMAINS
+        return getattr(obj, key) or default
+    except Exception:
+        return default
+
+
+def smtp(address, entry):
+    candidates = [address]
+    if entry is not None:
+        candidates.append(value(entry, "Address"))
+        for method in ("GetExchangeUser", "GetExchangeDistributionList"):
+            try:
+                candidates.append(getattr(entry, method)().PrimarySmtpAddress)
+            except Exception:
+                pass
         try:
-            body = html2txt(msg.HTMLBody) if msg.BodyFormat == 2 else (msg.Body or "")
-        except: body = ""
-        sig = _sig_block(body)
-        gsm = set(); sabit = set()
-        for m in RE_GSM.findall(sig):
-            n = _norm(m[0] if isinstance(m, tuple) else m)
-            digits = re.sub(r"\D","",n)
-            if 10 <= len(digits) <= 13: gsm.add(digits)
-        for m in RE_SABIT.findall(sig):
-            n = _norm(m[0] if isinstance(m, tuple) else m)
-            digits = re.sub(r"\D","",n)
-            if digits: sabit.add(digits)
-        name        = _name(sig, nm)
-        firma_sig   = _firma_from_sig(sig)
-        firma_disp  = firma_sig if firma_sig else dom.split(".")[0].upper()
-        return {
-            "email": em, "domain": dom,
-            "firma": dom.split(".")[0].upper(),
-            "firma_display": firma_disp,
-            "name": name, "title": _title(sig),
-            "gsm": list(gsm), "sabit": list(sabit),
-            "kisisel": kisisel,
-        }
-    except: return None
+            candidates.append(entry.PropertyAccessor.GetProperty(
+                "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"))
+        except Exception:
+            pass
+    for raw in candidates:
+        email = re.sub(r"^smtp:", "", str(raw or "").strip(), flags=re.I).lower()
+        if RE_EMAIL.fullmatch(email):
+            return email
+    return ""
+
+
+def sender_signature(msg, email):
+    body = value(msg, "Body")
+    current = re.split(r"(?im)^\s*(?:From:|Kimden:|Gönderen:|On .+ wrote:|>+|[-_]{5,}.*(?:Message|İleti)|_{5,})", body, maxsplit=1)[0]
+    marker = re.search(r"(?im)^\s*(?:--|saygılarımla|iyi çalışmalar|best regards|kind regards|regards|teşekkürler)[.,!]?[ \t]*$", current)
+    if marker is None:
+        return "", [], []
+    block = current[marker.end():].strip()
+    if len(block.splitlines()) > 16:
+        return "", [], []
+    addresses = {m.lower() for m in RE_EMAIL.findall(block)}
+    if addresses and email not in addresses:
+        return "", [], []
+    name = _name(block)
+    if not (email in addresses or name and name.casefold() == value(msg, "SenderName").casefold()):
+        return "", [], []
+    phones = [sorted({re.sub(r"\D", "", m.group()) for m in pattern.finditer(block)})
+              for pattern in (RE_GSM, RE_SABIT)]
+    return name, *phones
+
 
 def walk(folder, results, last_scan, stats, log_cb=None):
+    def record(email, display="", signature=None, entry=None):
+        if not email:
+            stats["unresolved"] += 1
+            return
+        local, domain = email.split("@")
+        if email not in results:
+            results[email] = dict(email=email, domain=domain, firma=domain, firma_display=domain,
+                                  name=local, title="", gsm=[], sabit=[], kisisel=domain in KISISEL_DOMAINS)
+            stats["yeni"] += 1
+        person = results[email]
+        if display:
+            person["sender_name"] = display
+        if entry is not None and not person.get("_directory_checked"):
+            try:
+                user = entry.GetExchangeUser()
+                if user and (user.PrimarySmtpAddress or "").lower() == email:
+                    person["name"] = value(user, "Name") or person["name"]
+                    for key, attr in (("gsm", "MobileTelephoneNumber"), ("sabit", "BusinessTelephoneNumber")):
+                        number = value(user, attr)
+                        if number:
+                            person[key] = [number]
+                    person["_directory_checked"] = True
+            except Exception:
+                pass
+        if signature:
+            name, mobiles, landlines = signature
+            if name and person["name"] == local:
+                person["name"] = name
+            for key, numbers in (("gsm", mobiles), ("sabit", landlines)):
+                if numbers and not person[key]:
+                    person[key] = numbers
+
     try:
-        items = folder.Items
-        try: items.Sort("[ReceivedTime]", True)
-        except: pass
-        for item in items:
-            try:
-                if item.Class != 43: continue
-                if last_scan:
+        for msg in folder.Items:
+            if value(msg, "Class") != 43:
+                continue
+            stats["tarandi"] += 1
+            sender = smtp(value(msg, "SenderEmailAddress"), value(msg, "Sender", None))
+            if sender:
+                record(sender, value(msg, "SenderName"), sender_signature(msg, sender), value(msg, "Sender", None))
+            recipients = value(msg, "Recipients", None)
+            if recipients is not None:
+                for index in range(1, recipients.Count + 1):
                     try:
-                        rcv = str(item.ReceivedTime)[:19].replace("T"," ")
-                        ls  = last_scan.strftime("%Y-%m-%d %H:%M:%S")
-                        if rcv <= ls: break
-                    except: pass
-                d = parse_mail(item)
-                if not d or not d["email"]: continue
-                stats["tarandi"] += 1
-                em = d["email"]
-                if em not in results:
-                    results[em] = d; stats["yeni"] += 1
-                else:
-                    ex = results[em]
-                    for fld in ["name","title","firma_display"]:
-                        if not ex.get(fld) and d.get(fld):
-                            ex[fld] = d[fld]
-                    for g in d.get("gsm",[]):
-                        if g not in ex.get("gsm",[]): ex.setdefault("gsm",[]).append(g)
-                    for s in d.get("sabit",[]):
-                        if s not in ex.get("sabit",[]): ex.setdefault("sabit",[]).append(s)
-            except: continue
+                        recipient = recipients.Item(index)
+                        entry = value(recipient, "AddressEntry", None)
+                        record(smtp(value(recipient, "Address"), entry), entry=entry)
+                    except Exception:
+                        stats["unresolved"] += 1
+    except Exception:
+        stats["errors"] += 1
+    try:
         for sub in folder.Folders:
-            try:
-                if log_cb: log_cb(f"  klasor: {sub.Name}")
-                walk(sub, results, last_scan, stats, log_cb)
-            except: continue
-    except: pass
+            if log_cb:
+                log_cb(f"Klasör: {sub.Name}")
+            walk(sub, results, None, stats, log_cb)
+    except Exception:
+        stats["errors"] += 1
 
 def load_data():
-    if not DATA_FILE.exists(): return {}, None
+    source = DATA_FILE if DATA_FILE.exists() else LEGACY_FILE
+    if not source.exists(): return {}, None
     try:
-        with open(DATA_FILE, encoding="utf-8") as f:
+        with open(source, encoding="utf-8") as f:
             d = json.load(f)
         last = d.get("last_scan")
         if last: last = datetime.datetime.fromisoformat(last)
@@ -230,8 +256,10 @@ def load_data():
 
 def save_data(contacts):
     payload = {"last_scan": datetime.datetime.now().isoformat(), "contacts": contacts}
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=DATA_FILE.parent, encoding="utf-8", delete=False) as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(f.name, DATA_FILE)
 
 # ---- Klasor agaci (secim penceresi icin) ----
 def get_folder_tree(log_cb=None):
@@ -243,29 +271,8 @@ def get_folder_tree(log_cb=None):
         ns      = outlook.GetNamespace("MAPI")
         tree = []
 
-        def collect(folder, depth, path_list):
-            node = {"name": folder.Name, "depth": depth, "path": path_list, "children": []}
-            try:
-                for sub in folder.Folders:
-                    try:
-                        node["children"].append(collect(sub, depth+1, path_list + [sub.Name]))
-                    except: continue
-            except: pass
-            return node
-
-        for i in range(1, ns.Folders.Count + 1):
-            try:
-                acc = ns.Folders.Item(i)
-                if log_cb: log_cb(f"hesap bulundu: {acc.Name}")
-                acc_node = {"name": acc.Name, "depth": 0, "path": [acc.Name], "children": []}
-                for j in range(1, acc.Folders.Count + 1):
-                    try:
-                        sub = acc.Folders.Item(j)
-                        if log_cb: log_cb(f"  klasor: {sub.Name}")
-                        acc_node["children"].append(collect(sub, 1, [acc.Name, sub.Name]))
-                    except: continue
-                tree.append(acc_node)
-            except: continue
+        for acc in ns.Folders:
+            tree.append({"name": acc.Name, "depth": 0, "path": [acc.Name], "children": []})
         return tree
     finally:
         pythoncom.CoUninitialize()
@@ -299,15 +306,15 @@ def do_scan(log_cb, done_cb, selected_paths=None):
     try:
         import win32com.client
         contacts, last_scan = load_data()
-        results = dict(contacts)
-        stats   = {"tarandi": 0, "yeni": 0}
+        results = {}
+        stats   = {"tarandi": 0, "yeni": 0, "errors": 0, "unresolved": 0}
         outlook = win32com.client.Dispatch("Outlook.Application")
         ns      = outlook.GetNamespace("MAPI")
 
         if selected_paths:
             for path in selected_paths:
                 folder = _resolve_folder(ns, path)
-                if folder is None: continue
+                if folder is None: raise RuntimeError("Seçilen hesap açılamadı.")
                 log_cb(f"klasor: {' / '.join(path)}")
                 walk(folder, results, last_scan, stats, log_cb)
         else:
@@ -323,6 +330,14 @@ def do_scan(log_cb, done_cb, selected_paths=None):
                         except: continue
                 except: continue
 
+        if stats["errors"]:
+            raise RuntimeError(f'{stats["errors"]} klasör tam okunamadı. Önceki rehber korundu.')
+        if DATA_FILE.exists():
+            shutil.copy2(DATA_FILE, DATA_FILE.with_suffix(".previous.json"))
+        for email, person in results.items():
+            if contacts.get(email, {}).get("not"):
+                person["not"] = contacts[email]["not"]
+        stats["yeni"] = len(results.keys() - contacts.keys())
         save_data(results)
         done_cb(results, stats)
     except Exception as e:
@@ -334,7 +349,7 @@ def group_by_firma(contacts):
     firms = {}; kisisel = {}
     for em, d in contacts.items():
         dom   = d.get("domain","")
-        firma = dom.split(".")[0].upper() if dom else "DİĞER"
+        firma = dom or "DİĞER"
         if d.get("kisisel") or dom in KISISEL_DOMAINS:
             kisisel.setdefault(firma, []).append(d)
         else:
@@ -360,6 +375,7 @@ def build_excel(contacts, path):
         cell.border = brd()
     def D(cell, val, bg="FFFFFF", bold=False):
         cell.value = val
+        if isinstance(val, str): cell.data_type = "s"
         cell.font  = Font(name="Calibri", size=9, bold=bold)
         cell.fill  = PatternFill("solid", fgColor=bg)
         cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
@@ -375,8 +391,8 @@ def build_excel(contacts, path):
         H(ws["A2"], f"Olusturulma: {ts}  |  Toplam: {sum(len(v) for v in data_firms.values())} kisi",
           bg="2D4A6E", sz=9, bold=False)
         ws.row_dimensions[2].height = 14
-        cols = ["FİRMA (İMZA)","DOMAIN","AD SOYAD","GÖREV","E-POSTA","CEP TEL","SABİT TEL","NOT"]
-        wids = [22, 20, 22, 28, 32, 16, 16, 20]
+        cols = ["FİRMA","E-POSTA","AD SOYAD","GÖNDEREN ADI","CEP TEL","SABİT TEL","NOT"]
+        wids = [28, 38, 28, 28, 20, 20, 24]
         for ci,(h,w) in enumerate(zip(cols, wids), start=1):
             H(ws.cell(row=3, column=ci), h, bg=accent)
             ws.column_dimensions[get_column_letter(ci)].width = w
@@ -389,17 +405,12 @@ def build_excel(contacts, path):
                 firma_disp = p.get("firma_display","") or firma
                 gsm_str    = "  /  ".join(p.get("gsm",[]))
                 sabit_str  = "  /  ".join(p.get("sabit",[]))
-                vals = [firma_disp if pi==0 else "", dom if pi==0 else "",
-                        p.get("name",""), p.get("title",""), p.get("email",""),
-                        gsm_str, sabit_str, p.get("not","")]
+                vals = [firma, p["email"], p["name"], p.get("sender_name",""), gsm_str, sabit_str, p.get("not","")]
                 for ci,val in enumerate(vals, start=1):
                     D(ws.cell(row=rn, column=ci), val, bg=bg, bold=(ci<=2 and pi==0))
                 ws.row_dimensions[rn].height = 16; rn += 1
-            for ci in range(1, 9):
-                ws.cell(row=rn, column=ci).fill = PatternFill("solid", fgColor="E2E8F0")
-            ws.row_dimensions[rn].height = 3; rn += 1
         ws.freeze_panes = "A4"
-        ws.auto_filter.ref = f"A3:{get_column_letter(8)}{rn-1}"
+        ws.auto_filter.ref = f"A3:{get_column_letter(7)}{rn-1}"
     write_sheet("Kurumsal Firmalar", firms,   is_first=True,  accent="1E3A5F")
     write_sheet("Kisisel Mailler",   kisisel, is_first=False, accent="7C3AED")
     # Özet sayfası
@@ -585,7 +596,7 @@ class FolderPickerDialog(tk.Toplevel):
 
     def _build(self):
         hdr = tk.Frame(self, bg=HDR_BG, pady=12); hdr.pack(fill="x")
-        tk.Label(hdr, text="📂  Taranacak Mail Klasörlerini Seçin",
+        tk.Label(hdr, text="📂  Taranacak Outlook Hesabını Seçin",
                  font=("Segoe UI",11,"bold"), bg=HDR_BG, fg=HDR_FG).pack(padx=16)
         tk.Label(hdr, text="İşaretlediğiniz klasörler ve TÜM alt klasörleri taranır",
                  font=("Segoe UI",8), bg=HDR_BG, fg="#93C5FD").pack()
@@ -594,7 +605,6 @@ class FolderPickerDialog(tk.Toplevel):
         qf = tk.Frame(self, bg=PANEL, pady=8); qf.pack(fill="x", padx=16)
         FlatBtn(qf, "✅ Tümünü Seç",    self._select_all,   bg="#0891B2", width=120).pack(side="left", padx=2)
         FlatBtn(qf, "⬜ Tümünü Kaldır", self._select_none,  bg="#94A3B8", width=130).pack(side="left", padx=2)
-        FlatBtn(qf, "📥 Standart Klasörler", self._select_standard, bg="#7C3AED", width=170).pack(side="left", padx=2)
 
         # Scrollable ağaç
         CF = tk.Frame(self, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
@@ -701,7 +711,7 @@ class FolderPickerDialog(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Outlook Firma Rehberi v4.6 — Poliport")
+        self.title("Outlook Firma Rehberi v4.7 — Poliport")
         self.geometry("1280x760"); self.minsize(960, 580)
         self.configure(bg=BG)
         try: self.state("zoomed")
@@ -1083,7 +1093,7 @@ class App(tk.Tk):
         self._status(f"✅  {stats['tarandi']} mail okundu, {stats['yeni']} yeni kişi eklendi")
         messagebox.showinfo("Tarama Tamamlandı",
             f"Tarama tamamlandı!\n\nOkunan mail  : {stats['tarandi']}\n"
-            f"Yeni kişi    : {stats['yeni']}\nToplam kişi  : {len(contacts)}\n"
+            f"Klasör/okuma hatası: {stats['errors']}  |  Çözülemeyen alıcı: {stats['unresolved']}\nYeni kişi    : {stats['yeni']}\nToplam kişi  : {len(contacts)}\n"
             f"Kurumsal     : {len(self._firms)}\nKişisel      : {sum(len(v) for v in self._kisisel.values())}")
 
     # ── Excel dışa aktar ────────────────────────────────────

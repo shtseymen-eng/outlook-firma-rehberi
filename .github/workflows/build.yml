@@ -2,6 +2,7 @@ name: Build & Release
 
 on:
   push:
+    branches: [classic-windows-4.7]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -9,7 +10,7 @@ on:
       version:
         description: 'Versiyon (orn: 4.0)'
         required: false
-        default: '4.0'
+        default: '4.7'
 
 permissions:
   contents: write
@@ -42,7 +43,7 @@ jobs:
           } elseif ('${{ github.event.inputs.version }}' -ne '') {
             $v = '${{ github.event.inputs.version }}'
           } else {
-            $v = '4.0'
+            $v = '4.7'
           }
           "VERSION=$v" >> $env:GITHUB_OUTPUT
           "TAG=v$v"    >> $env:GITHUB_OUTPUT
@@ -113,10 +114,11 @@ jobs:
           retention-days: 90
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.ref == 'refs/heads/classic-windows-4.7' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: Outlook Firma Rehberi ${{ steps.ver.outputs.TAG }}
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ steps.ver.outputs.TAG }}
           files: dist\OutlookFirmaRehberi_*_Setup.exe
           generate_release_notes: false
@@ -127,7 +129,7 @@ jobs:
             Outlook acik olmali.
 
             - Tum hesaplar + tum alt klasorler taranir
-            - Imzadan firma, isim, cep tel otomatik
+            - Firma e-posta alan adından alınır. Gönderen ve tüm alıcılar taranır.
             - Tekrarsiz mail adresleri
             - Excel cikti (Ozet + Kurumsal + Kisisel)
 
